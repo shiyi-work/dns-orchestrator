@@ -88,6 +88,35 @@ def test_zone_counts_run_in_ordered_batches_and_refresh_oauth_on_the_request_thr
     assert [(zone.id, zone.record_count) for zone in result] == [(str(i), i) for i in range(5)]
 
 
+def test_only_unfinished_zones_use_a_refreshed_oauth_token_on_later_pages():
+    owner = get_ident()
+    tokens = iter(["initial", "initial", "refreshed"])
+    seen = []
+
+    def token_provider():
+        assert get_ident() == owner
+        return next(tokens)
+
+    def handler(request):
+        if request.url.path.endswith("/zones"):
+            return httpx.Response(200, json=cloudflare_response([
+                {"id": "long", "name": "many.example.org"}, {"id": "short", "name": "one.example.org"},
+            ]))
+        zone = request.url.path.split("/")[-2]
+        page = int(request.url.params["page"])
+        seen.append((zone, page))
+        if page == 2 and request.headers["Authorization"] != "Bearer refreshed":
+            return httpx.Response(401, json={"success": False, "errors": [{"message": "expired"}]})
+        return httpx.Response(200, json=cloudflare_response(
+            [{"id": f"r{page}"}], page=page, total_pages=2 if zone == "long" else 1,
+        ))
+
+    adapter = make_adapter(handler)
+    adapter.token_provider = token_provider
+    assert [zone.record_count for zone in adapter.list_zones()] == [2, 1]
+    assert sorted(seen) == [("long", 1), ("long", 2), ("short", 1)]
+
+
 def test_failed_zone_count_stops_before_submitting_the_next_batch():
     requested = []
 

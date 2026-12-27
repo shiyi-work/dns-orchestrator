@@ -4,7 +4,6 @@ import json
 import shlex
 import time
 from concurrent.futures import ThreadPoolExecutor
-from functools import partial
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -51,32 +50,42 @@ class CloudflareAdapter(DNSProviderAdapter):
         params = {}
         if self.credential_values.get("account_id"):
             params["account.id"] = self.credential_values["account_id"]
-        zone_items = self._paginate("/zones", params=params, per_page=50)
-
-        def normalize_zone(item: dict[str, Any], *, token: str | None = None) -> Zone:
-            zone_id = str(item["id"])
-            # Count raw rows so unfamiliar record types still contribute to the
-            # zone summary, without silently dropping zones on permission errors.
-            records = self._paginate(self._records_path(zone_id), token=token)
-            return Zone(
-                id=zone_id,
+        zones = [
+            Zone(
+                id=str(item["id"]),
                 name=item["name"],
                 status=item.get("status", "active"),
-                record_count=len(records),
                 provider_fields={key: item[key] for key in ("account", "name_servers", "plan") if key in item},
             )
+            for item in self._paginate("/zones", params=params, per_page=50)
+        ]
 
-        if len(zone_items) < 2:
-            return [normalize_zone(item) for item in zone_items]
-        # 在请求线程中刷新 OAuth，工作线程仅读取 DNS，不访问 Django 数据库。
-        # 按批次提交，某一批失败时不会继续请求后面的域名。
-        zones = []
+        if len(zones) < 2:
+            for zone in zones:
+                zone.record_count = len(self._paginate(self._records_path(zone.id)))
+            return zones
         with ThreadPoolExecutor(max_workers=ZONE_COUNT_WORKERS) as executor:
-            for start in range(0, len(zone_items), ZONE_COUNT_WORKERS):
-                batch = zone_items[start:start + ZONE_COUNT_WORKERS]
-                count = partial(normalize_zone, token=self._access_token())
-                zones.extend(executor.map(count, batch))
+            for start in range(0, len(zones), ZONE_COUNT_WORKERS):
+                self._count_records(zones[start:start + ZONE_COUNT_WORKERS], executor)
         return zones
+
+    def _count_records(self, pending: list[Zone], executor: ThreadPoolExecutor) -> None:
+        page = 1
+        while pending:
+            # 每轮翻页前在请求线程刷新 OAuth，工作线程只读 DNS，不访问数据库。
+            token = self._access_token()
+            requests = [
+                (zone, executor.submit(self._page, self._records_path(zone.id), page, token=token))
+                for zone in pending
+            ]
+            pending = []
+            for zone, future in requests:
+                items, has_more = future.result()
+                # 直接累计原始条目数，计入未知记录类型，不保留整个域名的记录。
+                zone.record_count += len(items)
+                if has_more:
+                    pending.append(zone)
+            page += 1
 
     def list_records(self, zone: Zone) -> list[DNSRecord]:
         return [self._normalize_record(zone, item) for item in self._paginate(self._records_path(zone.id))]
@@ -184,26 +193,30 @@ class CloudflareAdapter(DNSProviderAdapter):
             raise ProviderAPIError(502, "Cloudflare returned an invalid DNS record response")
         return result
 
+    def _page(
+        self, path: str, page: int, *, params: Optional[dict[str, Any]] = None, per_page: int = 100,
+        token: str | None = None,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        query = {**(params or {}), "page": page, "per_page": per_page}
+        payload = self._request("GET", path, params=query, token=token)
+        items = payload.get("result")
+        if not isinstance(items, list):
+            raise ProviderAPIError(502, "Cloudflare returned an invalid paginated response")
+        total_pages = (payload.get("result_info") or {}).get("total_pages")
+        has_more = bool(items) and (page < int(total_pages) if total_pages is not None else len(items) >= per_page)
+        return items, has_more
+
     def _paginate(
         self, path: str, *, params: Optional[dict[str, Any]] = None, per_page: int = 100,
-        token: str | None = None,
     ) -> list[dict[str, Any]]:
         page = 1
         rows = []
         while True:
-            payload = self._request("GET", path, params={**(params or {}), "page": page, "per_page": per_page}, token=token)
-            items = payload.get("result")
-            if not isinstance(items, list):
-                raise ProviderAPIError(502, "Cloudflare returned an invalid paginated response")
+            items, has_more = self._page(path, page, params=params, per_page=per_page)
             rows.extend(items)
-            info = payload.get("result_info") or {}
-            total_pages = info.get("total_pages")
-            if not items or (total_pages is not None and page >= int(total_pages)):
-                break
-            if total_pages is None and len(items) < per_page:
-                break
+            if not has_more:
+                return rows
             page += 1
-        return rows
 
     def _access_token(self) -> str:
         return self.token_provider() if self.token_provider is not None else self.token

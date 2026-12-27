@@ -22,7 +22,7 @@ class UnsupportedProviderError(ValueError):
 
 @dataclass(repr=False)
 class _AdapterSlot:
-    version: tuple[str, str, str | None]
+    version: tuple[str, str, str | None] | None = None
     adapter: DNSProviderAdapter | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -42,13 +42,20 @@ class ProviderFactory:
         version = (account.provider, account.api_base, getattr(account, "credential_ciphertext", None))
         with self._adapters_guard:
             slot = self._adapters.get(account_id)
-            if slot is None or slot.version != version:
-                slot = self._adapters[account_id] = _AdapterSlot(version)
+            if slot is None:
+                slot = self._adapters[account_id] = _AdapterSlot()
 
-        # 仅将同一版本的首次构造串行化。换密或删除时，迟到的构造不能重新写回。
+        # 仅串行化同一账号的构造，已发出的网络请求不占用这把锁。
         with slot.lock:
-            if slot.adapter is None:
+            if slot.adapter is None or slot.version != version:
+                # 快照可能在登记缓存前就已失效。不要让迟到的快照挤掉新连接。
+                if not self.repository.matches_connection(account):
+                    with self._adapters_guard:
+                        if slot.adapter is None and self._adapters.get(account_id) is slot:
+                            del self._adapters[account_id]
+                    raise ValueError("账号信息已变更，请重试")
                 slot.adapter = self._build_adapter(account)
+                slot.version = version
             with self._adapters_guard:
                 if self._adapters.get(account_id) is not slot:
                     raise ValueError("账号信息已变更，请重试")

@@ -49,6 +49,33 @@ test('account record writes retain provider fields for create and update', async
   }
 })
 
+test('concurrent writes share one CSRF token request', async () => {
+  const originalFetch = globalThis.fetch
+  let csrfRequests = 0
+  globalThis.fetch = async (input, options) => {
+    const url = String(input)
+    if (url.endsWith('/auth/logout')) return new Response(null, { status: 204 })
+    if (url.endsWith('/csrf')) {
+      csrfRequests += 1
+      return Response.json({ csrf_token: 'csrf-shared' })
+    }
+    assert.equal(new Headers(options?.headers).get('X-CSRFToken'), 'csrf-shared')
+    return Response.json({ id: 'account-1', display_name: '生产账号' })
+  }
+  try {
+    await api.logout()
+    // 单独运行时，登出本身也会请求一次令牌。只统计接下来的并发写入。
+    csrfRequests = 0
+    await Promise.all([
+      api.updateAccount('account-1', { display_name: '生产账号' }),
+      api.updateAccount('account-2', { display_name: '备用账号' }),
+    ])
+    assert.equal(csrfRequests, 1)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test('authentication requests use the session cookie and CSRF token', async () => {
   const originalFetch = globalThis.fetch
   const requests: Array<{ url: string, method: string, csrf: string | undefined, credentials: RequestCredentials | undefined }> = []

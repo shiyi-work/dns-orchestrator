@@ -116,10 +116,13 @@ class AccountService:
             account.status = "unknown"
             account.last_error = ""
         account.save()
+        if credential is not None:
+            self.factory.invalidate(account.id)
         return self._summary(account)
 
     def delete_account(self, account_id: str) -> None:
         account = self._get_account(account_id)
+        self.factory.invalidate(account.id)
         self.repository.delete(account.id)
         remaining = self.repository.list(account.workspace)
         if remaining and not any(item.is_default for item in remaining):

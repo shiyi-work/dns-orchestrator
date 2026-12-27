@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shlex
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -48,20 +49,27 @@ class CloudflareAdapter(DNSProviderAdapter):
         params = {}
         if self.credential_values.get("account_id"):
             params["account.id"] = self.credential_values["account_id"]
-        zones = []
-        for item in self._paginate("/zones", params=params, per_page=50):
+        zone_items = self._paginate("/zones", params=params, per_page=50)
+
+        def normalize_zone(item: dict[str, Any]) -> Zone:
             zone_id = str(item["id"])
             # Count raw rows so unfamiliar record types still contribute to the
             # zone summary, without silently dropping zones on permission errors.
             records = self._paginate(self._records_path(zone_id))
-            zones.append(Zone(
+            return Zone(
                 id=zone_id,
                 name=item["name"],
                 status=item.get("status", "active"),
                 record_count=len(records),
                 provider_fields={key: item[key] for key in ("account", "name_servers", "plan") if key in item},
-            ))
-        return zones
+            )
+
+        if len(zone_items) < 2:
+            return [normalize_zone(item) for item in zone_items]
+        # Zone discovery is read-only. Bound concurrency so large accounts do
+        # not serialize one record-count request per zone or overload a provider.
+        with ThreadPoolExecutor(max_workers=min(4, len(zone_items))) as executor:
+            return list(executor.map(normalize_zone, zone_items))
 
     def list_records(self, zone: Zone) -> list[DNSRecord]:
         return [self._normalize_record(zone, item) for item in self._paginate(self._records_path(zone.id))]

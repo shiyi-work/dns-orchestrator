@@ -52,6 +52,25 @@ def test_factory_uses_refreshing_access_token_for_cloudflare_oauth_credentials()
     assert adapter.token_provider is not None
 
 
+def test_factory_reuses_adapter_and_invalidates_it_after_credentials_change():
+    account = SimpleNamespace(id="account-1", provider="cloudflare", api_base="")
+    repository = Mock()
+    repository.decrypt.return_value = {"token": "test-token"}
+    factory = ProviderFactory(repository)
+
+    first = factory.for_account(account)
+    second = factory.for_account(account)
+
+    assert first is second
+    repository.decrypt.assert_called_once_with(account)
+
+    factory.invalidate(account.id)
+    third = factory.for_account(account)
+
+    assert third is not first
+    assert repository.decrypt.call_count == 2
+
+
 @pytest.mark.parametrize("payload", [
     {"expires_in": 3600},
     {"access_token": "access-token"},

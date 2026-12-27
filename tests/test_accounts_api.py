@@ -238,6 +238,7 @@ def test_renaming_account_preserves_credentials_and_replacing_them_resets_verifi
     account = create_account(client, "原名称")
     stored = ProviderAccount.objects.get(pk=account["id"])
     original_ciphertext = stored.credential_ciphertext
+    cached_adapter = services_module.account_service.factory.for_account(stored)
 
     renamed = client.patch(
         f"/api/accounts/{account['id']}", {"display_name": "新名称"}, format="json"
@@ -259,6 +260,8 @@ def test_renaming_account_preserves_credentials_and_replacing_them_resets_verifi
     assert stored.credential_ciphertext != original_ciphertext
     assert stored.status == "unknown"
     assert "credential" not in replaced.json()
+    refreshed_adapter = services_module.account_service.factory.for_account(stored)
+    assert refreshed_adapter is not cached_adapter
 
 
 def test_default_switch_and_account_scoped_records_are_isolated():

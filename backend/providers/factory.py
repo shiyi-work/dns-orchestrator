@@ -20,39 +20,70 @@ class ProviderFactory:
     def __init__(self, repository, demo_mode: bool = False):
         self.repository = repository
         self.demo_mode = demo_mode
-        self._demo_adapters = {}
+        # Keep one adapter per account so its httpx.Client can reuse pooled
+        # connections across requests. The previous implementation created a
+        # fresh client for every API call and never closed it.
+        self._adapters = {}
+        self._adapters_guard = threading.Lock()
         self._refresh_locks = {}
         self._refresh_locks_guard = threading.Lock()
 
     def for_account(self, account) -> DNSProviderAdapter:
+        account_id = str(getattr(account, "pk", None) or getattr(account, "id", ""))
+        with self._adapters_guard:
+            cached = self._adapters.get(account_id)
+        if cached is not None:
+            return cached
+
         if account.provider == "godaddy":
             credentials = self.repository.decrypt(account)
             demo_account = self.demo_mode and credentials.get("token") == "demo-token"
-            if demo_account and str(account.id) in self._demo_adapters:
-                return self._demo_adapters[str(account.id)]
             adapter = GoDaddyAdapter(
                 account,
                 credentials,
                 demo_mode=demo_account,
             )
-            if demo_account:
-                self._demo_adapters[str(account.id)] = adapter
-            return adapter
-        if account.provider == "cloudflare":
+        elif account.provider == "cloudflare":
             credentials = self.repository.decrypt(account)
             if credentials.get("auth_mode") != "oauth":
-                return CloudflareAdapter(account, credentials)
-            return CloudflareAdapter(
-                account,
-                credentials,
-                token_provider=lambda: self._cloudflare_access_token(account),
-            )
-        adapters = {"aliyun": AliyunAdapter, "tencent": TencentAdapter}
-        if account.provider in adapters:
-            return adapters[account.provider](account, self.repository.decrypt(account))
-        raise UnsupportedProviderError(
-            f"Provider '{account.provider}' is not supported"
-        )
+                adapter = CloudflareAdapter(account, credentials)
+            else:
+                adapter = CloudflareAdapter(
+                    account,
+                    credentials,
+                    token_provider=lambda: self._cloudflare_access_token(account),
+                )
+        else:
+            adapters = {"aliyun": AliyunAdapter, "tencent": TencentAdapter}
+            if account.provider not in adapters:
+                raise UnsupportedProviderError(
+                    f"Provider '{account.provider}' is not supported"
+                )
+            adapter = adapters[account.provider](account, self.repository.decrypt(account))
+
+        # Two concurrent requests can miss the cache together. Keep the first
+        # adapter and close the duplicate so it does not leak its client.
+        with self._adapters_guard:
+            existing = self._adapters.setdefault(account_id, adapter)
+        if existing is not adapter:
+            self._close_adapter(adapter)
+        return existing
+
+    def invalidate(self, account_id: str) -> None:
+        """Drop and close a cached adapter after account credentials change."""
+        with self._adapters_guard:
+            adapter = self._adapters.pop(str(account_id), None)
+        if adapter is not None:
+            self._close_adapter(adapter)
+
+    @staticmethod
+    def _close_adapter(adapter: DNSProviderAdapter) -> None:
+        for attribute in ("http", "client"):
+            client = getattr(adapter, attribute, None)
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
+                return
 
     def _cloudflare_access_token(self, account) -> str:
         lock = self._refresh_lock(str(account.pk))

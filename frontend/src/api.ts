@@ -2,6 +2,7 @@ import type { AccountCreate, AccountUpdate, ActivityEntry, DNSRecord, DomainSumm
 
 const API_BASE = import.meta.env?.VITE_API_BASE_URL ?? '/api'
 let csrfToken = ''
+let csrfRequest: Promise<string> | null = null
 let workspaceMode: 'real' | 'demo' = 'real'
 
 export interface AuthUser {
@@ -22,10 +23,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   // 在获取 CSRF 前固定工作区，防止等待期间切换模式使请求误投到另一侧。
   if (!path.startsWith('/auth/')) headers['X-DNS-Mode'] = workspaceMode
   if (!['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes(method.toUpperCase())) {
-    if (!csrfToken) {
-      const tokenResponse = await fetch(`${API_BASE}/csrf`, { credentials: 'include' })
-      if (tokenResponse.ok) csrfToken = (await tokenResponse.json()).csrf_token
-    }
+    if (!csrfToken) await ensureCsrfToken()
     if (csrfToken) headers['X-CSRFToken'] = csrfToken
   }
   const response = await fetch(`${API_BASE}${path}`, {
@@ -33,7 +31,10 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     credentials: 'include',
     headers,
   })
-  if (path === '/auth/login' || path === '/auth/logout' || path === '/auth/mode' || response.status === 403) csrfToken = ''
+  if (path === '/auth/login' || path === '/auth/logout' || path === '/auth/mode' || response.status === 403) {
+    csrfToken = ''
+    csrfRequest = null
+  }
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}))
     // 提供商的 401 只代表该平台凭证失效，管理台会话仍可用于修正账号。
@@ -45,6 +46,22 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
+}
+
+async function ensureCsrfToken(): Promise<string> {
+  if (csrfToken) return csrfToken
+  if (!csrfRequest) {
+    csrfRequest = fetch(`${API_BASE}/csrf`, { credentials: 'include' })
+      .then(async (response) => {
+        if (!response.ok) return ''
+        const payload = await response.json() as { csrf_token?: unknown }
+        return typeof payload.csrf_token === 'string' ? payload.csrf_token : ''
+      })
+      .catch(() => '')
+      .finally(() => { csrfRequest = null })
+  }
+  csrfToken = await csrfRequest
+  return csrfToken
 }
 
 async function sessionRequest(path: string, payload?: object): Promise<AuthSession> {

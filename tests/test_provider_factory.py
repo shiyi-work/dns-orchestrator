@@ -115,6 +115,40 @@ def test_invalidation_during_construction_cannot_publish_an_old_adapter():
     assert factory.for_account(account).token == "new"
 
 
+def test_current_snapshot_waiting_for_a_stale_one_gets_a_client_on_the_first_try():
+    checking_old, waiting = Event(), Event()
+    old = SimpleNamespace(id="a", provider="cloudflare", api_base="", credential_ciphertext="v1")
+    current = SimpleNamespace(id="a", provider="cloudflare", api_base="", credential_ciphertext="v2")
+
+    class ObservedCache(dict):
+        def get(self, key, default=None):
+            # 在新请求取得旧槽、等待旧快照校验完成时，才允许旧请求清理缓存。
+            if checking_old.is_set():
+                waiting.set()
+            return super().get(key, default)
+
+    def matches_connection(account):
+        if account is old:
+            checking_old.set()
+            assert waiting.wait(5)
+            return False
+        return True
+
+    repository = Mock()
+    repository.matches_connection.side_effect = matches_connection
+    repository.decrypt.return_value = {"token": "current"}
+    factory = ProviderFactory(repository)
+    factory._adapters = ObservedCache()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(factory.for_account, old)
+        assert checking_old.wait(5)
+        second = executor.submit(factory.for_account, current)
+        with pytest.raises(ValueError, match="账号信息已变更"):
+            first.result(timeout=10)
+        assert second.result(timeout=10) is factory.for_account(current)
+    repository.decrypt.assert_called_once_with(current)
+
+
 def test_invalidating_during_pagination_allows_in_flight_reads_to_finish(monkeypatch):
     account = SimpleNamespace(id="a", provider="cloudflare", api_base="")
     factory = ProviderFactory(Mock(decrypt=Mock(return_value={"token": "mock-token"})))

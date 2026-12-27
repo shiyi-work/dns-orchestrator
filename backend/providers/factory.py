@@ -3,7 +3,11 @@ from __future__ import annotations
 import os
 import threading
 import time
+import weakref
+from dataclasses import dataclass, field
+
 import httpx
+
 from backend.accounts.models import ProviderAccount
 from .base import DNSProviderAdapter
 from .godaddy import GoDaddyAdapter
@@ -16,25 +20,41 @@ class UnsupportedProviderError(ValueError):
     pass
 
 
+@dataclass(repr=False)
+class _AdapterSlot:
+    version: tuple[str, str, str | None]
+    adapter: DNSProviderAdapter | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
 class ProviderFactory:
     def __init__(self, repository, demo_mode: bool = False):
         self.repository = repository
         self.demo_mode = demo_mode
-        # Keep one adapter per account so its httpx.Client can reuse pooled
-        # connections across requests. The previous implementation created a
-        # fresh client for every API call and never closed it.
-        self._adapters = {}
+        self._adapters: dict[str, _AdapterSlot] = {}
         self._adapters_guard = threading.Lock()
         self._refresh_locks = {}
         self._refresh_locks_guard = threading.Lock()
 
     def for_account(self, account) -> DNSProviderAdapter:
-        account_id = str(getattr(account, "pk", None) or getattr(account, "id", ""))
+        account_id = str(account.id)
+        # 其他进程也可能更换凭证。每次都与这次查询到的账号快照匹配。
+        version = (account.provider, account.api_base, getattr(account, "credential_ciphertext", None))
         with self._adapters_guard:
-            cached = self._adapters.get(account_id)
-        if cached is not None:
-            return cached
+            slot = self._adapters.get(account_id)
+            if slot is None or slot.version != version:
+                slot = self._adapters[account_id] = _AdapterSlot(version)
 
+        # 仅将同一版本的首次构造串行化。换密或删除时，迟到的构造不能重新写回。
+        with slot.lock:
+            if slot.adapter is None:
+                slot.adapter = self._build_adapter(account)
+            with self._adapters_guard:
+                if self._adapters.get(account_id) is not slot:
+                    raise ValueError("账号信息已变更，请重试")
+                return slot.adapter
+
+    def _build_adapter(self, account) -> DNSProviderAdapter:
         if account.provider == "godaddy":
             credentials = self.repository.decrypt(account)
             demo_account = self.demo_mode and credentials.get("token") == "demo-token"
@@ -43,6 +63,7 @@ class ProviderFactory:
                 credentials,
                 demo_mode=demo_account,
             )
+            client = adapter.client.http
         elif account.provider == "cloudflare":
             credentials = self.repository.decrypt(account)
             if credentials.get("auth_mode") != "oauth":
@@ -53,6 +74,7 @@ class ProviderFactory:
                     credentials,
                     token_provider=lambda: self._cloudflare_access_token(account),
                 )
+            client = adapter.http
         else:
             adapters = {"aliyun": AliyunAdapter, "tencent": TencentAdapter}
             if account.provider not in adapters:
@@ -60,30 +82,16 @@ class ProviderFactory:
                     f"Provider '{account.provider}' is not supported"
                 )
             adapter = adapters[account.provider](account, self.repository.decrypt(account))
+            client = adapter.http if account.provider == "aliyun" else adapter.client
 
-        # Two concurrent requests can miss the cache together. Keep the first
-        # adapter and close the duplicate so it does not leak its client.
-        with self._adapters_guard:
-            existing = self._adapters.setdefault(account_id, adapter)
-        if existing is not adapter:
-            self._close_adapter(adapter)
-        return existing
+        # 正在分页或并发统计的请求仍持有适配器，最后一个引用释放后再关闭连接池。
+        # 回调只绑定 HTTP 客户端，避免反向持有适配器本身。
+        weakref.finalize(adapter, client.close)
+        return adapter
 
     def invalidate(self, account_id: str) -> None:
-        """Drop and close a cached adapter after account credentials change."""
         with self._adapters_guard:
-            adapter = self._adapters.pop(str(account_id), None)
-        if adapter is not None:
-            self._close_adapter(adapter)
-
-    @staticmethod
-    def _close_adapter(adapter: DNSProviderAdapter) -> None:
-        for attribute in ("http", "client"):
-            client = getattr(adapter, attribute, None)
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
-                return
+            self._adapters.pop(str(account_id), None)
 
     def _cloudflare_access_token(self, account) -> str:
         lock = self._refresh_lock(str(account.pk))

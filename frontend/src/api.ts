@@ -1,7 +1,6 @@
 import type { AccountCreate, AccountUpdate, ActivityEntry, DNSRecord, DomainSummary, ProviderAccountSummary, ProviderMetadata, RecordDraft, Zone } from './types'
 
 const API_BASE = import.meta.env?.VITE_API_BASE_URL ?? '/api'
-let csrfToken = ''
 let csrfRequest: Promise<string> | null = null
 let workspaceMode: 'real' | 'demo' = 'real'
 
@@ -23,8 +22,15 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   // 在获取 CSRF 前固定工作区，防止等待期间切换模式使请求误投到另一侧。
   if (!path.startsWith('/auth/')) headers['X-DNS-Mode'] = workspaceMode
   if (!['GET', 'HEAD', 'OPTIONS', 'TRACE'].includes(method.toUpperCase())) {
-    if (!csrfToken) await ensureCsrfToken()
-    if (csrfToken) headers['X-CSRFToken'] = csrfToken
+    // 等待期间如已切换会话，旧请求不能借用新会话的令牌继续写入。
+    const pending = csrfRequest ??= fetchCsrfToken()
+    try {
+      headers['X-CSRFToken'] = await pending
+    } catch (error) {
+      if (csrfRequest === pending) csrfRequest = null
+      throw error
+    }
+    if (csrfRequest !== pending) throw new Error('会话已变更，请重新操作')
   }
   const response = await fetch(`${API_BASE}${path}`, {
     ...options,
@@ -32,14 +38,13 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
     headers,
   })
   if (path === '/auth/login' || path === '/auth/logout' || path === '/auth/mode' || response.status === 403) {
-    csrfToken = ''
     csrfRequest = null
   }
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}))
     // 提供商的 401 只代表该平台凭证失效，管理台会话仍可用于修正账号。
     if (response.status === 401 && payload.code === 'login_required') {
-      csrfToken = ''
+      csrfRequest = null
       window.dispatchEvent(new Event('dns-auth-expired'))
     }
     throw new Error(payload.detail ?? `请求失败（HTTP ${response.status}）`)
@@ -48,20 +53,13 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   return response.json() as Promise<T>
 }
 
-async function ensureCsrfToken(): Promise<string> {
-  if (csrfToken) return csrfToken
-  if (!csrfRequest) {
-    csrfRequest = fetch(`${API_BASE}/csrf`, { credentials: 'include' })
-      .then(async (response) => {
-        if (!response.ok) return ''
-        const payload = await response.json() as { csrf_token?: unknown }
-        return typeof payload.csrf_token === 'string' ? payload.csrf_token : ''
-      })
-      .catch(() => '')
-      .finally(() => { csrfRequest = null })
+async function fetchCsrfToken(): Promise<string> {
+  const response = await fetch(`${API_BASE}/csrf`, { credentials: 'include' })
+  const payload = response.ok ? await response.json().catch(() => null) : null
+  if (typeof payload?.csrf_token !== 'string' || !payload.csrf_token.trim()) {
+    throw new Error('获取 CSRF 令牌失败，请重试')
   }
-  csrfToken = await csrfRequest
-  return csrfToken
+  return payload.csrf_token
 }
 
 async function sessionRequest(path: string, payload?: object): Promise<AuthSession> {

@@ -4,6 +4,7 @@ import json
 import shlex
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -15,6 +16,7 @@ from .errors import ProviderAPIError
 
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 RECORD_TYPES = ["A", "AAAA", "CNAME", "MX", "TXT", "NS", "SRV", "CAA"]
+ZONE_COUNT_WORKERS = 4
 
 
 class CloudflareAdapter(DNSProviderAdapter):
@@ -51,11 +53,11 @@ class CloudflareAdapter(DNSProviderAdapter):
             params["account.id"] = self.credential_values["account_id"]
         zone_items = self._paginate("/zones", params=params, per_page=50)
 
-        def normalize_zone(item: dict[str, Any]) -> Zone:
+        def normalize_zone(item: dict[str, Any], *, token: str | None = None) -> Zone:
             zone_id = str(item["id"])
             # Count raw rows so unfamiliar record types still contribute to the
             # zone summary, without silently dropping zones on permission errors.
-            records = self._paginate(self._records_path(zone_id))
+            records = self._paginate(self._records_path(zone_id), token=token)
             return Zone(
                 id=zone_id,
                 name=item["name"],
@@ -66,10 +68,15 @@ class CloudflareAdapter(DNSProviderAdapter):
 
         if len(zone_items) < 2:
             return [normalize_zone(item) for item in zone_items]
-        # Zone discovery is read-only. Bound concurrency so large accounts do
-        # not serialize one record-count request per zone or overload a provider.
-        with ThreadPoolExecutor(max_workers=min(4, len(zone_items))) as executor:
-            return list(executor.map(normalize_zone, zone_items))
+        # 在请求线程中刷新 OAuth，工作线程仅读取 DNS，不访问 Django 数据库。
+        # 按批次提交，某一批失败时不会继续请求后面的域名。
+        zones = []
+        with ThreadPoolExecutor(max_workers=ZONE_COUNT_WORKERS) as executor:
+            for start in range(0, len(zone_items), ZONE_COUNT_WORKERS):
+                batch = zone_items[start:start + ZONE_COUNT_WORKERS]
+                count = partial(normalize_zone, token=self._access_token())
+                zones.extend(executor.map(count, batch))
+        return zones
 
     def list_records(self, zone: Zone) -> list[DNSRecord]:
         return [self._normalize_record(zone, item) for item in self._paginate(self._records_path(zone.id))]
@@ -177,11 +184,14 @@ class CloudflareAdapter(DNSProviderAdapter):
             raise ProviderAPIError(502, "Cloudflare returned an invalid DNS record response")
         return result
 
-    def _paginate(self, path: str, *, params: Optional[dict[str, Any]] = None, per_page: int = 100) -> list[dict[str, Any]]:
+    def _paginate(
+        self, path: str, *, params: Optional[dict[str, Any]] = None, per_page: int = 100,
+        token: str | None = None,
+    ) -> list[dict[str, Any]]:
         page = 1
         rows = []
         while True:
-            payload = self._request("GET", path, params={**(params or {}), "page": page, "per_page": per_page})
+            payload = self._request("GET", path, params={**(params or {}), "page": page, "per_page": per_page}, token=token)
             items = payload.get("result")
             if not isinstance(items, list):
                 raise ProviderAPIError(502, "Cloudflare returned an invalid paginated response")
@@ -195,26 +205,34 @@ class CloudflareAdapter(DNSProviderAdapter):
             page += 1
         return rows
 
-    def _redact(self, message: str) -> str:
-        return message.replace(self.token, "[REDACTED]")
+    def _access_token(self) -> str:
+        return self.token_provider() if self.token_provider is not None else self.token
+
+    def _redact(self, message: str, token: str | None = None) -> str:
+        for secret in sorted({self.token, token or ""}, key=len, reverse=True):
+            if secret:
+                message = message.replace(secret, "[REDACTED]")
+        return message
 
     def _request(
         self, method: str, path: str, *, params: Optional[dict[str, Any]] = None, json: Optional[dict[str, Any]] = None,
+        token: str | None = None,
     ) -> dict[str, Any]:
-        if self.token_provider is not None:
-            self.token = self.token_provider()
+        # 请求头与错误脱敏始终使用同一枚令牌，避免并发刷新互相覆盖。
+        if token is None:
+            token = self._access_token()
         attempts = 2 if method == "GET" else 1
         for attempt in range(attempts):
             try:
                 response = self.http.request(
                     method, f"{self.api_base}{path}", params=params, json=json,
-                    headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json"},
+                    headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
                 )
             except httpx.HTTPError as exc:
                 if attempt + 1 < attempts:
                     self.sleeper(0.05)
                     continue
-                raise ProviderAPIError(503, self._redact(f"Cloudflare request failed: {exc}"), retryable=True) from exc
+                raise ProviderAPIError(503, self._redact(f"Cloudflare request failed: {exc}", token), retryable=True) from exc
             retryable = response.status_code in RETRYABLE_STATUS_CODES
             if retryable and attempt + 1 < attempts:
                 self.sleeper(0.05)
@@ -231,6 +249,6 @@ class CloudflareAdapter(DNSProviderAdapter):
                 messages = [str(error.get("message", "")) for error in errors if isinstance(error, dict)]
                 message = "; ".join(filter(None, messages)) or f"Cloudflare request failed (HTTP {response.status_code})"
                 status_code = response.status_code if response.is_error else 400
-                raise ProviderAPIError(status_code, self._redact(message), retryable=retryable)
+                raise ProviderAPIError(status_code, self._redact(message, token), retryable=retryable)
             return payload
         raise ProviderAPIError(503, "Cloudflare request failed", retryable=True)

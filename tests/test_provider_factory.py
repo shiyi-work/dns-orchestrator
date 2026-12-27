@@ -1,6 +1,10 @@
+import gc
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from backend.providers.aliyun import AliyunAdapter
@@ -69,6 +73,80 @@ def test_factory_reuses_adapter_and_invalidates_it_after_credentials_change():
 
     assert third is not first
     assert repository.decrypt.call_count == 2
+
+
+def test_changed_credential_or_endpoint_replaces_cached_client_without_local_invalidation():
+    repository = Mock()
+    repository.decrypt.side_effect = lambda account: {"token": f"mock-{account.credential_ciphertext}"}
+    factory = ProviderFactory(repository)
+    account = SimpleNamespace(id="a", provider="cloudflare", api_base="", credential_ciphertext="v1")
+    original = factory.for_account(account)
+
+    account.credential_ciphertext = "v2"
+    rotated = factory.for_account(account)
+    assert rotated is not original
+    assert rotated.token == "mock-v2"
+    account.api_base = "https://new.example.org"
+    assert factory.for_account(account).api_base == "https://new.example.org/client/v4"
+
+
+def test_invalidation_during_construction_cannot_publish_an_old_adapter():
+    started, resume = Event(), Event()
+    account = SimpleNamespace(id="a", provider="cloudflare", api_base="")
+    repository = Mock()
+
+    def decrypt(_):
+        started.set()
+        assert resume.wait(5)
+        return {"token": "old"}
+
+    repository.decrypt.side_effect = decrypt
+    factory = ProviderFactory(repository)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        old = executor.submit(factory.for_account, account)
+        assert started.wait(5)
+        factory.invalidate(account.id)
+        resume.set()
+        with pytest.raises(ValueError, match="账号信息已变更"):
+            old.result(timeout=5)
+
+    repository.decrypt.side_effect = None
+    repository.decrypt.return_value = {"token": "new"}
+    assert factory.for_account(account).token == "new"
+
+
+def test_invalidating_during_pagination_allows_in_flight_reads_to_finish(monkeypatch):
+    account = SimpleNamespace(id="a", provider="cloudflare", api_base="")
+    factory = ProviderFactory(Mock(decrypt=Mock(return_value={"token": "mock-token"})))
+
+    def respond(request):
+        if request.url.path.endswith("/zones"):
+            factory.invalidate(account.id)
+            result = [{"id": "one", "name": "example.org"}]
+        else:
+            result = [{"id": "record"}]
+        return httpx.Response(200, json={"success": True, "result": result})
+
+    client = httpx.Client(transport=httpx.MockTransport(respond))
+    close = Mock(wraps=client.close)
+    monkeypatch.setattr(client, "close", close)
+    monkeypatch.setattr("backend.providers.cloudflare.httpx.Client", lambda **kwargs: client)
+    adapter = factory.for_account(account)
+    assert adapter.list_zones()[0].record_count == 1
+    close.assert_not_called()
+    del adapter
+    gc.collect()
+    close.assert_called_once_with()
+    assert client.is_closed
+
+
+def test_godaddy_eviction_closes_the_nested_http_client():
+    account = SimpleNamespace(id="a", provider="godaddy", api_base="")
+    factory = ProviderFactory(Mock(decrypt=Mock(return_value={"token": "mock-token"})))
+    client = factory.for_account(account).client.http
+    factory.invalidate(account.id)
+    gc.collect()
+    assert client.is_closed
 
 
 @pytest.mark.parametrize("payload", [

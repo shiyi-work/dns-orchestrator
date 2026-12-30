@@ -22,6 +22,10 @@ class UnsupportedProviderError(ValueError):
     pass
 
 
+class AccountUnavailableError(ValueError):
+    """The selected account has changed or no longer exists."""
+
+
 @dataclass(repr=False)
 class _AdapterSlot:
     version: tuple[str, str, str | None] | None = None
@@ -64,13 +68,13 @@ class ProviderFactory:
                     with self._adapters_guard:
                         if self._adapters.get(account_id) is slot:
                             del self._adapters[account_id]
-                raise ValueError("账号信息已变更，请重试")
+                raise AccountUnavailableError("账号信息已变更，请重试")
             if slot.adapter is None or slot.version != version:
                 slot.adapter = self._build_adapter(account)
                 slot.version = version
             with self._adapters_guard:
                 if self._adapters.get(account_id) is not slot:
-                    raise ValueError("账号信息已变更，请重试")
+                    raise AccountUnavailableError("账号信息已变更，请重试")
                 return slot.adapter
 
     def _build_adapter(self, account) -> DNSProviderAdapter:

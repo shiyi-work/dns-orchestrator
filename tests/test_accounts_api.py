@@ -296,6 +296,33 @@ def test_cached_connection_rejects_stale_snapshot_after_external_change(change):
         assert service.factory.for_account(current) is not cached
 
 
+def test_legacy_domains_reports_a_stale_default_account(monkeypatch):
+    client = account_client()
+    account = create_account(client, "默认账号")
+    service = services_module.account_service
+    service.factory.for_account(service._get_account(account["id"]))
+    monkeypatch.setattr(service.repository, "matches_connection", lambda account: False)
+
+    response = client.get("/api/domains")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "账号信息已变更，请重试"}
+
+
+def test_legacy_domains_reports_a_deleted_default_account(monkeypatch):
+    client = account_client()
+    account = create_account(client, "已删除账号")
+    service = services_module.account_service
+    selected = service._get_account(account["id"])
+    monkeypatch.setattr(service, "default_account", lambda: selected)
+    service.repository.delete(selected.pk)
+
+    response = client.get("/api/domains")
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "account was not found"}
+
+
 def test_snapshot_loaded_before_account_deletion_cannot_repopulate_the_cache():
     client = account_client()
     account = create_account(client, "待删除")

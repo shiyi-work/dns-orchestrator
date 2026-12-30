@@ -249,7 +249,7 @@ def test_renaming_account_preserves_credentials_and_replacing_them_resets_verifi
     assert renamed.status_code == 200
     assert renamed.json()["display_name"] == "新名称"
     assert stored.credential_ciphertext == original_ciphertext
-    with django_assert_num_queries(0):
+    with django_assert_num_queries(1):
         assert factory.for_account(stored) is cached_adapter
     old_snapshot = ProviderAccount.objects.get(pk=stored.pk)
 
@@ -268,8 +268,32 @@ def test_renaming_account_preserves_credentials_and_replacing_them_resets_verifi
     assert refreshed_adapter is not cached_adapter
     with pytest.raises(ValueError, match="账号信息已变更"):
         factory.for_account(old_snapshot)
-    with django_assert_num_queries(0):
+    with django_assert_num_queries(1):
         assert factory.for_account(stored) is refreshed_adapter
+
+
+@pytest.mark.parametrize("change", ["credentials", "endpoint", "delete"])
+def test_cached_connection_rejects_stale_snapshot_after_external_change(change):
+    client = account_client()
+    account = create_account(client, "缓存中的账号")
+    service = services_module.account_service
+    snapshot = service._get_account(account["id"])
+    cached = service.factory.for_account(snapshot)
+
+    # 直接改数据库，模拟其他进程写入，本进程不会收到 invalidate。
+    current = ProviderAccount.objects.get(pk=snapshot.pk)
+    if change == "credentials":
+        service.repository.replace_credentials(current, {"token": "updated-test-token"})
+    elif change == "endpoint":
+        current.api_base = "https://provider.example.invalid"
+        current.save(update_fields=["api_base"])
+    else:
+        current.delete()
+
+    with pytest.raises(ValueError, match="账号信息已变更"):
+        service.factory.for_account(snapshot)
+    if change != "delete":
+        assert service.factory.for_account(current) is not cached
 
 
 def test_snapshot_loaded_before_account_deletion_cannot_repopulate_the_cache():
